@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Ruby caller searches no longer count reads of local variables and parameters inside conditionals as method calls.
 - CodeGraph now finds calls to force-unwrapped functions such as `left!(1)` when they initialize a Swift tuple at file scope.
 - C and C++ files with many escaped quotes in an unfinished literal ending in a backslash no longer stall indexing.
 - When `codegraph serve --path` names a file or a missing folder in a linked Git worktree, answers now warn you if they use the parent checkout’s index.

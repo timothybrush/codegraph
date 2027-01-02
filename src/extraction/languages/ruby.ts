@@ -126,8 +126,8 @@ function rubyBareCallName(node: SyntaxNode, parent: string | undefined): string 
   return name;
 }
 
-function rubyLocalBinding(node: SyntaxNode, parent: SyntaxNode | undefined): boolean {
-  switch (parent?.type) {
+function rubyLocalBinding(node: SyntaxNode, parent: SyntaxNode, kind = parent.type): boolean {
+  switch (kind) {
     case 'method_parameters':
     case 'block_parameters':
     case 'lambda_parameters':
@@ -261,7 +261,7 @@ export function findRubyQuotedAppend(
       if (kind === 'identifier' && (candidate || retry)) {
         const parent = ancestors.at(-1);
         const local = bindings.at(-1);
-        if (local && rubyLocalBinding(node, parent)) {
+        if (local && parent && rubyLocalBinding(node, parent)) {
           // A block captures outer names. A new name expires at its end.
           const name = node.text;
           local.until.set(name, Math.max(local.until.get(name) ?? 0, local.node.endIndex));
@@ -505,15 +505,53 @@ function rubyCaptureNames(binary: SyntaxNode): string[] | undefined {
   return names;
 }
 
-/** Track explicit block parameters and named captures on the body walk.
+/** Track local names in declaration order on the body walk.
  * Counts retain outer bindings when a nested block exits. */
 export class RubyBlockParameters {
   private active = new Map<string, number>();
   private readonly bindings: string[] = [];
   private readonly scopes = new WeakMap<SyntaxNode, { body?: number | null; locals: Map<string, number> }>();
-  private parameterList?: number;
+
+  // Many methods never need to distinguish a bare call from a local read.
+  constructor(private pendingBody?: SyntaxNode) {}
+
+  // The ordinary walk starts at the body. Collect parameter names and
+  // assignments in defaults, skipping scopes that close before the body.
+  // A nested singleton's receiver still runs in the surrounding scope.
+  private seedParameters(body: SyntaxNode): void {
+    const method = body.parent;
+    if (!method || (method.type !== 'method' && method.type !== 'singleton_method') ||
+      body.type === 'method_parameters') return;
+    const parameters = method.childForFieldName('parameters');
+    if (!parameters) return;
+    const pending = [parameters];
+    while (pending.length) {
+      const parent = pending.pop()!;
+      const kind = parent.type;
+      const closedBody = kind === 'method' || kind === 'singleton_method' ||
+        kind === 'class' || kind === 'singleton_class' || kind === 'module'
+        ? parent.childForFieldName('body')?.id : undefined;
+      for (const child of namedChildrenOf(parent)) {
+        const type = child.type;
+        if (type === 'identifier') {
+          this.bindIdentifier(child, parent);
+        } else if (type !== 'block' && type !== 'do_block' && type !== 'lambda' &&
+          type !== 'method_parameters' && child.id !== closedBody && child.namedChildCount) {
+          pending.push(child);
+        }
+      }
+    }
+  }
 
   has(name: string): boolean {
+    if (this.active.has(name)) return true;
+    if (!this.pendingBody) return false;
+    // Even if the first read is inside a block, method bindings must
+    // survive its exit. Keep their counts off the block's undo stack.
+    const start = this.bindings.length;
+    this.seedParameters(this.pendingBody);
+    this.pendingBody = undefined;
+    this.bindings.length = start;
     return this.active.has(name);
   }
 
@@ -543,18 +581,19 @@ export class RubyBlockParameters {
     }
     if (scope && (nodeType === 'method_parameters' || scope.body === node.id)) {
       const outer = this.active;
+      const outerBody = this.pendingBody;
       const start = this.bindings.length;
       this.active = scope.locals;
+      this.pendingBody = undefined;
       return () => {
         this.bindings.length = start;
         this.active = outer;
+        this.pendingBody = outerBody;
       };
     }
 
     if (nodeType === 'block' || nodeType === 'do_block' || nodeType === 'lambda') {
-      const outer = this.parameterList;
       const start = this.bindings.length;
-      this.parameterList = nodeType === 'lambda' ? undefined : node.childForFieldName('parameters')?.id;
       return () => {
         while (this.bindings.length > start) {
           const name = this.bindings.pop()!;
@@ -562,33 +601,36 @@ export class RubyBlockParameters {
           if (count === 1) this.active.delete(name);
           else this.active.set(name, count - 1);
         }
-        this.parameterList = outer;
       };
     }
 
-    if (this.parameterList !== undefined && parent?.id === this.parameterList) {
-      if (nodeType === 'destructured_parameter') {
-        const outer = this.parameterList;
-        this.parameterList = node.id;
-        return () => { this.parameterList = outer; };
-      }
-
-      // Register the name before visiting its default, so the default and
-      // the rest of the block can read the parameter.
-      const name = nodeType === 'identifier' ? node : node.childForFieldName('name');
-      if (name?.type === 'identifier') this.bind(name.text);
-    }
+    if (nodeType === 'identifier' && parent) this.bindIdentifier(node, parent);
     return undefined;
+  }
+
+  // Register only direct targets as we reach them. In particular,
+  // `obj.phase, x = ...` binds x but neither obj nor phase.
+  private bindIdentifier(node: SyntaxNode, parent: SyntaxNode): void {
+    const kind = parent.type;
+    if (rubyLocalBinding(node, parent, kind) ||
+      kind === 'left_assignment_list' || kind === 'destructured_left_assignment' ||
+      kind === 'rest_assignment' || kind === 'exception_variable' ||
+      (kind === 'for' && parent.childForFieldName('pattern')?.id === node.id)) {
+      this.bind(node.text);
+    }
   }
 }
 
 /** The graph walk can skip method defaults, but a capture in a default
  * binds in the body. Classify reads separately in files that can bind
- * captures or use block parameters in heredocs. */
-export function rubyBoundReads(root: SyntaxNode, source: string): Set<number> | undefined {
+ * captures or read locals at a heredoc opener. */
+export function rubyBindingInfo(root: SyntaxNode, source: string): {
+  hasHeredocs: boolean;
+  boundReads?: Set<number>;
+} {
   const captures = source.includes('=~') && (source.includes('(?<') || source.includes("(?'"));
   const heredocs = source.includes('<<');
-  if (!captures && !(heredocs && source.includes('|'))) return;
+  if (!captures && !heredocs) return { hasHeredocs: false };
 
   const bodiesByOpener = new Map<number, SyntaxNode>();
   const pairedBodies = new Set<number>();
@@ -612,7 +654,10 @@ export function rubyBoundReads(root: SyntaxNode, source: string): Set<number> | 
       queues.push({ end: node.endIndex, openers: [], next: 0 });
     }
   }
-  if (!captures && pairedBodies.size === 0) return;
+  // Reuse this search for relocation. Ordinary appends have no parts,
+  // but even an unmatched opener in a recovered tree keeps the old walk.
+  const hasHeredocs = parts.length > 0;
+  if (!captures && pairedBodies.size === 0) return { hasHeredocs };
 
   // Walk bindings separately so jumping to a heredoc body never changes graph
   // ownership, traversal order, or which parts of the Ruby tree emit calls.
@@ -645,7 +690,7 @@ export function rubyBoundReads(root: SyntaxNode, source: string): Set<number> | 
       if (child) pending.push({ node: child, parent: node });
     }
   }
-  return bindings;
+  return { hasHeredocs, boundReads: bindings };
 }
 
 export const rubyExtractor: LanguageExtractor = {

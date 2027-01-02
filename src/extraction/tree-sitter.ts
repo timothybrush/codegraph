@@ -27,7 +27,7 @@ import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import {
   findRubyQuotedAppend, mayHaveRubyQuotedAppend, rubyQuotedAppendInRootError, rubyQuotedAppendIsShift,
   RUBY_QUOTED_APPEND_RETRIES,
-  RubyBlockParameters, rubyBoundReads,
+  RubyBlockParameters, rubyBindingInfo,
 } from './languages/ruby';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
 import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
@@ -1353,7 +1353,7 @@ export class TreeSitterExtractor {
   // Spans in the append-only reference list, one per parameter list already scanned inside another.
   private nestedParameterTypeRefs?: Map<number, { start: number; end: number }>;
   private swiftCallStarts?: Map<number, { start: SyntaxNode | null; comment?: SwiftCallComment }>;
-  private rubyBoundReads?: Set<number>;
+  private rubyBindings?: ReturnType<typeof rubyBindingInfo>;
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
   // Same-file reads of file-scope const/var symbols → `references` edges so impact analysis catches
   // value consumers ("change this constant/table, affect its readers").
@@ -1698,7 +1698,7 @@ export class TreeSitterExtractor {
       if (packageNodeId) this.nodeStack.push(packageNodeId);
 
       if (this.language === 'ruby') {
-        this.rubyBoundReads = rubyBoundReads(this.tree.rootNode, this.source);
+        this.rubyBindings = rubyBindingInfo(this.tree.rootNode, this.source);
       }
       this.visitNode(this.tree.rootNode);
       if (this.cfmlQueryExpressions.length > 0) {
@@ -1761,7 +1761,7 @@ export class TreeSitterExtractor {
       this.source = '';
       this.sourceAsWritten = null;
       this.cfmlQueryExpressions = [];
-      this.rubyBoundReads = undefined;
+      this.rubyBindings = undefined;
       this.swiftCallStarts = undefined;
     }
 
@@ -9137,7 +9137,7 @@ export class TreeSitterExtractor {
   }
 
   private cachedRubyHeredocs(): RubyHeredocs {
-    return this.rubyHeredocCache ??= this.source.includes('<<')
+    return this.rubyHeredocCache ??= this.rubyBindings?.hasHeredocs
       ? rubyHeredocs(this.tree!.rootNode, this.source)
       : {
           openers: new Map(), receiverBodies: new Map(), relocatedDefaults: new Map(),
@@ -9153,7 +9153,7 @@ export class TreeSitterExtractor {
   }
 
   private visitRelocatedRubyDefaults(node: SyntaxNode, emptyClassMethod = false): void {
-    if (this.language !== 'ruby' || !getChildByField(node, 'parameters')) return;
+    if (!this.rubyBindings?.hasHeredocs || !getChildByField(node, 'parameters')) return;
     // Empty class methods never started the file-wide heredoc walk. Claim
     // only their own bodies, leaving unrelated hidden openers untouched.
     const heredocs = emptyClassMethod ? this.cachedRubyHeredocs() : this.getRubyHeredocs();
@@ -9175,8 +9175,8 @@ export class TreeSitterExtractor {
     if (!this.extractor) return;
 
     const pending: PendingVisit[] = [{ node: body }];
-    let rubyBlockParameters = this.language === 'ruby' && !this.rubyBoundReads
-      ? new RubyBlockParameters() : undefined;
+    let rubyBlockParameters = this.language === 'ruby' && !this.rubyBindings?.boundReads
+      ? new RubyBlockParameters(body) : undefined;
     const queueNamedBodies = this.language === 'typescript' || this.language === 'tsx';
     const queueBody: QueueFunctionBody = (nestedBody, defaults) => {
       // Only the receiver sees enclosing Ruby block parameters.
@@ -9261,7 +9261,7 @@ export class TreeSitterExtractor {
       } else if (this.extractor!.extractBareCall) {
         const calleeName = this.extractor!.extractBareCall(node, this.source, parent);
         if (calleeName &&
-          !(this.rubyBoundReads?.has(node.id) ?? rubyBlockParameters?.has(calleeName)) &&
+          !(this.rubyBindings?.boundReads?.has(node.id) ?? rubyBlockParameters?.has(calleeName)) &&
           this.nodeStack.length > 0) {
           const callerId = this.nodeStack[this.nodeStack.length - 1];
           if (callerId) {

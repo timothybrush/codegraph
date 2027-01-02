@@ -116,46 +116,39 @@ struct Scope {
 
 #[derive(Default)]
 struct BlockParameters<'t> {
+    pending_body: Option<Node<'t>>,
     active: HashMap<&'t str, usize>,
     bindings: Vec<&'t str>,
 }
 
 #[derive(Clone, Copy, Default)]
-enum ParameterNode {
-    #[default]
-    Other,
-    List,
-    Parameter,
-}
-
-#[derive(Clone, Copy, Default)]
 struct BindingVisit {
-    parameter_node: ParameterNode,
+    binds_local: bool,
     fresh_scope: bool,
 }
 
 struct ChildBindings<'t> {
-    block: Option<Node<'t>>,
-    children_are_parameters: bool,
+    parent: Node<'t>,
     method: bool,
     scope_body: Option<Node<'t>>,
 }
 
 impl<'t> ChildBindings<'t> {
     fn visit(&self, child: Node<'t>) -> BindingVisit {
-        let parameter_node = if self.children_are_parameters {
-            ParameterNode::Parameter
-        } else if self.block.is_some_and(|block| {
-            child.kind() == "block_parameters" && block.child_by_field_name("parameters") == Some(child)
-        }) {
-            ParameterNode::List
-        } else {
-            ParameterNode::Other
+        // Only direct targets bind. An attribute or indexed target can
+        // contain identifiers without introducing any local names.
+        let kind = child.kind();
+        let binds_local = kind == "identifier" && {
+            let parent_kind = self.parent.kind();
+            local_binding(child, self.parent, parent_kind)
+                || matches!(parent_kind, "left_assignment_list" | "destructured_left_assignment"
+                    | "rest_assignment" | "exception_variable")
+                || (parent_kind == "for" && self.parent.child_by_field_name("pattern") == Some(child))
         };
         BindingVisit {
-            parameter_node,
+            binds_local,
             fresh_scope: self.scope_body == Some(child)
-                || (self.method && child.kind() == "method_parameters"),
+                || (self.method && kind == "method_parameters"),
         }
     }
 }
@@ -194,21 +187,44 @@ impl<'t> BlockParameters<'t> {
         *self.active.entry(name).or_default() += 1;
     }
 
-    fn enter(&mut self, node: Node<'t>, kind: &str, visit: BindingVisit, src: &'t str) {
-        if matches!(visit.parameter_node, ParameterNode::Parameter) && kind != "destructured_parameter" {
-            // Activate the name before its default and every later parameter.
-            let name = if kind == "identifier" {
-                Some(node)
-            } else {
-                node.child_by_field_name("name")
-            };
-            if let Some(name) = name.filter(|name| name.kind() == "identifier") {
-                self.bind(&src[name.byte_range()]);
+    // Only inspect method defaults on the first bare read that the
+    // current block and body bindings cannot answer.
+    fn has(&mut self, name: &str, src: &'t str) -> bool {
+        if self.active.contains_key(name) {
+            return true;
+        }
+        let Some(body) = self.pending_body.take() else { return false };
+        self.seed_parameters(body, src);
+        self.active.contains_key(name)
+    }
+
+    // Ordinary methods start at the body. Keep parameters and assignments
+    // from their defaults, skipping scopes that close before the body.
+    fn seed_parameters(&mut self, body: Node<'t>, src: &'t str) {
+        let Some(method) = body.parent() else { return };
+        if !matches!(method.kind(), "method" | "singleton_method") || body.kind() == "method_parameters" {
+            return;
+        }
+        let Some(parameters) = method.child_by_field_name("parameters") else { return };
+        let mut pending = vec![parameters];
+        while let Some(parent) = pending.pop() {
+            let children = self.children(parent, parent.kind());
+            for child in parent.named_children(&mut parent.walk()) {
+                let visit = children.visit(child);
+                if visit.binds_local {
+                    // The first read may be inside a block. Method bindings
+                    // outlive it, so keep them off the block's undo stack.
+                    *self.active.entry(&src[child.byte_range()]).or_default() += 1;
+                } else if !visit.fresh_scope && !matches!(child.kind(), "block" | "do_block" | "lambda")
+                    && child.named_child_count() > 0
+                {
+                    pending.push(child);
+                }
             }
         }
     }
 
-    fn children(&self, node: Node<'t>, kind: &str, visit: BindingVisit) -> ChildBindings<'t> {
+    fn children(&self, node: Node<'t>, kind: &str) -> ChildBindings<'t> {
         let method = matches!(kind, "method" | "singleton_method");
         let scope_body = if method || matches!(kind, "class" | "singleton_class" | "module") {
             // Defaults and bodies have their own locals. The receiver keeps
@@ -217,16 +233,7 @@ impl<'t> BlockParameters<'t> {
         } else {
             None
         };
-        ChildBindings {
-            block: matches!(kind, "block" | "do_block").then_some(node),
-            children_are_parameters: matches!(
-                (visit.parameter_node, kind),
-                (ParameterNode::List, "block_parameters")
-                    | (ParameterNode::Parameter, "destructured_parameter")
-            ),
-            method,
-            scope_body,
-        }
+        ChildBindings { parent: node, method, scope_body }
     }
 
     fn bind_captures(&mut self, node: Node<'t>, src: &'t str) {
@@ -263,6 +270,7 @@ impl<'t> BlockParameters<'t> {
 
 #[derive(Default)]
 struct HeredocPairs<'t> {
+    has_parts: bool,
     bodies: HashMap<usize, Node<'t>>,
     paired: HashSet<usize>,
 }
@@ -278,6 +286,7 @@ impl<'t> HeredocPairs<'t> {
             let node = cursor.node();
             let kind = node.kind();
             if matches!(kind, "heredoc_beginning" | "heredoc_body") {
+                pairs.has_parts = true;
                 while node.start_byte() >= queues.last().unwrap().0 {
                     queues.pop();
                 }
@@ -318,7 +327,9 @@ impl<'t> HeredocPairs<'t> {
     ) {
         stack_guard!();
         let kind = node.kind();
-        parameters.enter(node, kind, visit, src);
+        if visit.binds_local {
+            parameters.bind(&src[node.byte_range()]);
+        }
         if kind == "identifier" && !parameters.active.is_empty() {
             let name = &src[node.byte_range()];
             if is_bare_call(name, parent_kind) && parameters.active.contains_key(name) {
@@ -330,7 +341,7 @@ impl<'t> HeredocPairs<'t> {
                 self.classify(body, kind, BindingVisit::default(), parameters, src, bindings);
             }
         }
-        let children = parameters.children(node, kind, visit);
+        let children = parameters.children(node, kind);
         let start = parameters.bindings.len();
         // Method defaults and the body share locals. The receiver still
         // evaluates in the surrounding scope.
@@ -442,6 +453,7 @@ struct SingletonParts<'t> {
 
 pub struct Walker<'t> {
     root: Node<'t>,
+    has_heredocs: bool,
     heredocs: Option<Heredocs<'t>>,
     singletons: HashMap<usize, SingletonParts<'t>>,
     moved_heredocs: HashSet<usize>,
@@ -622,8 +634,8 @@ fn is_bare_call(name: &str, parent: &str) -> bool {
     ) && name.as_bytes().first().is_some_and(|c| !c.is_ascii_uppercase())
 }
 
-fn local_binding(node: Node, parent: Node) -> bool {
-    let field = match parent.kind() {
+fn local_binding(node: Node, parent: Node, parent_kind: &str) -> bool {
+    let field = match parent_kind {
         "method_parameters" | "block_parameters" | "lambda_parameters" | "destructured_parameter" => return true,
         "assignment" | "operator_assignment" => "left",
         "optional_parameter" | "keyword_parameter" | "splat_parameter"
@@ -769,7 +781,7 @@ fn find_quoted_append(
                 let name = source.get(node.byte_range()).ok_or(())?;
                 visible = scope == WalkScope::Method && is_bare_call(name, parent.kind());
                 if let Some(&(local, owner)) = bindings.last() {
-                    if local_binding(node, parent) {
+                    if local_binding(node, parent, parent.kind()) {
                         // A block captures outer names. A new name expires at its end.
                         let end = bound_until.entry((owner, name)).or_insert(0);
                         *end = (*end).max(local.end_byte());
@@ -1087,14 +1099,18 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         }
     }
 
-    // Mirror rubyBoundReads. The graph walk can skip method defaults even
+    // Mirror rubyBindingInfo. The graph walk can skip method defaults even
     // though a capture in a default binds in the body.
     let captures = source.contains("=~") && (source.contains("(?<") || source.contains("(?'"));
     let heredocs = source.contains("<<");
+    let mut has_heredocs = false;
     let mut bound_reads = None;
-    if captures || (heredocs && source.contains('|')) {
+    if captures || heredocs {
         let root = tree.root_node();
         let pairs = if heredocs { HeredocPairs::collect(root) } else { HeredocPairs::default() };
+        // Ordinary appends need no relocation walk. Keep it even for
+        // unpaired parts in a recovered tree.
+        has_heredocs = pairs.has_parts;
         if captures || !pairs.paired.is_empty() {
             let mut bindings = HashSet::new();
             pairs.classify(
@@ -1111,6 +1127,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
 
     let mut w = Walker {
         root: tree.root_node(),
+        has_heredocs,
         heredocs: None,
         singletons: HashMap::new(),
         moved_heredocs: HashSet::new(),
@@ -1747,7 +1764,11 @@ impl<'t> Walker<'t> {
 
     fn visit_function_body(&mut self, body: Node<'t>) {
         stack_guard!();
-        self.visit_for_calls_and_structure(body, BindingVisit::default(), &mut BlockParameters::default());
+        let mut parameters = BlockParameters::default();
+        if self.bound_reads.is_none() {
+            parameters.pending_body = Some(body);
+        }
+        self.visit_for_calls_and_structure(body, BindingVisit::default(), &mut parameters);
     }
 
     fn visit_for_calls_and_structure(
@@ -1769,8 +1790,8 @@ impl<'t> Walker<'t> {
             block_parameters
         };
         let classify = self.bound_reads.is_none();
-        if classify {
-            block_parameters.enter(node, kind, visit, self.src);
+        if classify && visit.binds_local {
+            block_parameters.bind(&self.src[node.byte_range()]);
         }
 
         self.maybe_capture_fn_refs(node);
@@ -1783,7 +1804,7 @@ impl<'t> Walker<'t> {
             // NOT in the set, so `5.times { beep }` emits nothing for beep).
             let bound = match &self.bound_reads {
                 Some(bindings) => bindings.contains(&node.id()),
-                None => block_parameters.active.contains_key(bare),
+                None => block_parameters.has(bare, self.src),
             };
             if !bound {
                 let from = self.top_row();
@@ -1832,7 +1853,7 @@ impl<'t> Walker<'t> {
         } else {
             node
         };
-        let children = block_parameters.children(node, kind, visit);
+        let children = block_parameters.children(node, kind);
         let start = block_parameters.bindings.len();
         for c in expression.named_children(&mut expression.walk()) {
             self.visit_for_calls_and_structure(c, children.visit(c), block_parameters);
@@ -1854,12 +1875,12 @@ impl<'t> Walker<'t> {
 
     fn cached_heredocs(&mut self) -> &mut Heredocs<'t> {
         self.heredocs.get_or_insert_with(|| {
-            if self.src.contains("<<") { ruby_heredocs(self.root, self.src) } else { Heredocs::default() }
+            if self.has_heredocs { ruby_heredocs(self.root, self.src) } else { Heredocs::default() }
         })
     }
 
     fn visit_relocated_defaults(&mut self, node: Node<'t>, empty_class_method: bool) {
-        if node.child_by_field_name("parameters").is_none() {
+        if !self.has_heredocs || node.child_by_field_name("parameters").is_none() {
             return;
         }
         // Empty class methods never started the file-wide heredoc walk. Claim
@@ -1955,16 +1976,20 @@ impl<'t> Walker<'t> {
         let Some(row) = self.create_node("function", &name, node, extra) else { return };
         // (ruby ∉ TYPE_ANNOTATION_LANGUAGES; decorators are a structural no-op)
         self.stack.push(Scope { row, kind: "function", name });
-        // Preserve the calls already emitted for nested singleton defaults.
-        for &default in singleton_defaults {
-            self.visit_function_body(default);
-        }
-        // A nested method can end before its default heredoc, even without a body.
+        let body = node.child_by_field_name("body");
         if singleton_defaults.is_empty() {
+            // A nested method can end before its default heredoc, even without a body.
             self.visit_relocated_defaults(node, false);
-        }
-        if let Some(body) = node.child_by_field_name("body") {
-            self.visit_function_body(body);
+            if let Some(body) = body {
+                self.visit_function_body(body);
+            }
+        } else {
+            // Nested singleton defaults already emit calls. Walk them once,
+            // in declaration order, sharing their bindings with the body.
+            let mut parameters = BlockParameters::default();
+            for root in singleton_defaults.iter().copied().chain(body) {
+                self.visit_for_calls_and_structure(root, BindingVisit::default(), &mut parameters);
+            }
         }
         self.stack.pop();
     }
