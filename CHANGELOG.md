@@ -73,6 +73,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - ColdFusion caller searches now keep later methods and their calls when a concatenated query string has an unfinished interpolation.
 - Ruby files that define singleton methods inside deeply nested receiver expressions now index faster.
 - Swift tuple initializers now show calls on the right side of arithmetic operators at their correct source locations.
+- Swift call searches now find parenthesized function names in negated calls within file-level tuple initializers.
 - On Windows, worktree warnings now keep the server name when you start CodeGraph with `--path` on a network share.
 - Ruby caller searches no longer count reads of simple named regular expression captures as method calls.
 - Ruby caller searches now recognize local variables captured by matches such as `%r#(?<pulse>x)# =~ data`, so reading `pulse` no longer appears as a method call.

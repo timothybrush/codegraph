@@ -661,12 +661,12 @@ interface SwiftInitializerCall {
 }
 
 function swiftInitializerTarget(
-  node: SyntaxNode, source: string, hasOperator: (value: SyntaxNode) => boolean,
+  node: SyntaxNode, source: string, hasOperator: (value: SyntaxNode) => boolean, allowUnaryMinus = false,
 ): SyntaxNode {
   const kind = node.type;
   if (kind === 'simple_identifier' || kind === 'navigation_expression' || kind === 'call_expression') return node;
   // Follow arithmetic before unwrapping groups: x + (f)() calls f, (x + f)() does not.
-  return swiftGroupedTarget(swiftCallTarget(node, source) ?? node, source, hasOperator);
+  return swiftGroupedTarget(swiftCallTarget(node, source, allowUnaryMinus) ?? node, source, hasOperator);
 }
 
 /** A grouped callee has exactly one value, independently of comments. */
@@ -684,13 +684,33 @@ function swiftGroupedTarget(
   return target;
 }
 
+/** Read the one expression in a parenthesized operand parsed as a call suffix. */
+function swiftUnaryInitializerGroup(suffix: SyntaxNode): SyntaxNode | null {
+  const parts = suffix.namedChildren.filter((child) => child.type !== 'comment' && child.type !== 'multiline_comment');
+  if (parts.length !== 1 || parts[0]?.type !== 'value_arguments') return null;
+  let value: SyntaxNode | null = null;
+  let comma = false;
+  for (const child of parts[0].children) {
+    if (child.type === 'value_argument') {
+      if (value || comma) return null;
+      value = child.childForFieldName('value');
+      if (!value || value.startIndex !== child.startIndex) return null;
+    } else if (child.type === ',') {
+      if (!value || comma) return null;
+      comma = true;
+    } else if (!['(', ')', 'comment', 'multiline_comment'].includes(child.type)) {
+      return null;
+    }
+  }
+  return value;
+}
+
 /** Follow the same receiver rules as extractCall, using only the identifiers
  * and calls in the initializer. Mirrored in swift.rs. */
 function swiftInitializerName(
-  node: SyntaxNode, source: string, resolved: Map<number, SwiftInitializerCall>,
+  callee: SyntaxNode, source: string, resolved: Map<number, SwiftInitializerCall>,
   hasOperator: (value: SyntaxNode) => boolean,
 ): [name: string, links: number] | null {
-  let callee = swiftInitializerTarget(node, source, hasOperator);
   // Unwrap the function in left!(1) only here. In service!.right(2) the
   // unwrap belongs to the receiver, whose existing name rules still apply.
   while (callee.type === 'postfix_expression' && callee.childForFieldName('operation')?.type === 'bang') {
@@ -831,12 +851,12 @@ function isSwiftArithmetic(kind: string): boolean {
   return kind === 'additive_expression' || kind === 'multiplicative_expression';
 }
 
-function swiftCallTarget(node: SyntaxNode, source: string): SyntaxNode | null {
+function swiftCallTarget(node: SyntaxNode, source: string, allowUnaryMinus = false): SyntaxNode | null {
   let cur = peelSwiftCallWrappers(node, source);
   while (isSwiftArithmetic(cur.type)) {
     const rhs = getChildByField(cur, 'rhs');
     // `x + -(y)` has only an anonymous operator token before the suffix.
-    if (!rhs?.isNamed) return null;
+    if (!rhs?.isNamed) return allowUnaryMinus && rhs?.type === '-' ? rhs : null;
     cur = peelSwiftCallWrappers(rhs, source);
   }
   return cur;
@@ -5198,16 +5218,23 @@ export class TreeSitterExtractor {
     const hasOperator = (value: SyntaxNode) => this.swiftCallStart(value, 'group').start !== value;
     for (let i = calls.length - 1; i >= 0; i--) {
       const { call, target, suffix, next } = calls[i]!;
-      const result = swiftInitializerName(target, this.source, resolved, hasOperator);
+      const callee = swiftInitializerTarget(target, this.source, hasOperator, true);
+      // In x + -(f)(), the parser reads (f) as a suffix on the minus token.
+      // Keep that group as a reference until the next suffix invokes it.
+      const group = callee.type === '-' && suffix && callee.endIndex === suffix.startIndex
+        ? swiftUnaryInitializerGroup(suffix) : null;
+      if (group && hasOperator(group)) continue;
+      const namedTarget = group ? swiftInitializerTarget(group, this.source, hasOperator) : callee;
+      const result = swiftInitializerName(namedTarget, this.source, resolved, hasOperator);
       if (!result) continue;
       const [name, links] = result;
       if (!name) continue;
       // A single argument holds all labels in a reference like build(from:using:).
-      const args = suffix?.namedChildren.find((c) => c?.type === 'value_arguments');
+      const args = !group ? suffix?.namedChildren.find((c) => c?.type === 'value_arguments') : undefined;
       const arg = args?.namedChildren.find((c) => c?.type === 'value_argument');
-      const reference = !!arg?.childForFieldName('reference_specifier');
-      let operand: SyntaxNode | undefined;
-      if (next < arithmetic.length && arithmetic[next]! < target.endIndex) {
+      const reference = !!group || !!arg?.childForFieldName('reference_specifier');
+      let operand = group ? callee : undefined;
+      if (!operand && next < arithmetic.length && arithmetic[next]! < target.endIndex) {
         // Follow the same first child as swiftCallStart. A direct call already
         // knows its operand. Do not carry it across parentheses or wrappers.
         const receiver = target.type === 'navigation_expression' ? target.namedChildren[0] : target;

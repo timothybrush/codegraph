@@ -173,11 +173,14 @@ fn is_arithmetic(kind: &str) -> bool {
     matches!(kind, "additive_expression" | "multiplicative_expression")
 }
 
-fn call_target<'t>(node: Node<'t>, src: &str) -> Option<Node<'t>> {
+fn call_target<'t>(node: Node<'t>, src: &str, allow_unary_minus: bool) -> Option<Node<'t>> {
     let mut cur = peel_call_wrappers(node, src);
     while is_arithmetic(cur.kind()) {
         // The rhs of `x + -(y)` is an anonymous operator token.
-        let rhs = cur.child_by_field_name("rhs").filter(|r| r.is_named())?;
+        let rhs = cur.child_by_field_name("rhs")?;
+        if !rhs.is_named() {
+            return (allow_unary_minus && rhs.kind() == "-").then_some(rhs);
+        }
         cur = peel_call_wrappers(rhs, src);
     }
     Some(cur)
@@ -489,12 +492,12 @@ struct InitializerCall<'t> {
     reference: bool,
 }
 
-fn initializer_target<'t>(node: Node<'t>, src: &str, starts: &mut CallStarts<'t>) -> Node<'t> {
+fn initializer_target<'t>(node: Node<'t>, src: &str, starts: &mut CallStarts<'t>, allow_unary_minus: bool) -> Node<'t> {
     if matches!(node.kind(), "simple_identifier" | "navigation_expression" | "call_expression") {
         return node;
     }
     // Follow arithmetic before unwrapping groups: x + (f)() calls f, (x + f)() does not.
-    let target = call_target(node, src).unwrap_or(node);
+    let target = call_target(node, src, allow_unary_minus).unwrap_or(node);
     grouped_target(target, src, |value| call_start(value, src, CallMode::Group, starts).0 != value)
 }
 
@@ -515,6 +518,30 @@ fn grouped_target<'t>(mut target: Node<'t>, src: &str, mut has_operator: impl Fn
         target = peel_call_wrappers(value, src);
     }
     target
+}
+
+/// Read the one expression in a parenthesized operand parsed as a call suffix.
+fn unary_initializer_group(suffix: Node) -> Option<Node> {
+    let mut cursor = suffix.walk();
+    let mut parts = suffix.named_children(&mut cursor)
+        .filter(|child| !matches!(child.kind(), "comment" | "multiline_comment"));
+    let args = parts.next().filter(|child| child.kind() == "value_arguments")?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut value = None;
+    let mut comma = false;
+    for child in args.children(&mut args.walk()) {
+        match child.kind() {
+            "value_argument" if value.is_none() && !comma => {
+                value = Some(child.child_by_field_name("value").filter(|v| v.start_byte() == child.start_byte())?);
+            }
+            "," if value.is_some() && !comma => comma = true,
+            "(" | ")" | "comment" | "multiline_comment" => {}
+            _ => return None,
+        }
+    }
+    value
 }
 
 fn initializer_member(node: Node) -> Option<Node> {
@@ -1327,7 +1354,20 @@ impl<'t> Walker<'t> {
         // same extraction budget.
         let mut remaining = crate::stack::arena_limit().saturating_sub(self.arena.len() as usize);
         for &(call, target, suffix, next) in calls.iter().rev() {
-            let Some((name, links)) = self.initializer_name(target, &resolved) else { continue };
+            let callee = initializer_target(target, self.src, &mut self.call_starts, true);
+            // In x + -(f)(), the parser reads (f) as a suffix on the minus token.
+            // Keep that group as a reference until the next suffix invokes it.
+            let group = (callee.kind() == "-" && callee.end_byte() == suffix.start_byte())
+                .then(|| unary_initializer_group(suffix)).flatten();
+            let named_target = if let Some(value) = group {
+                if call_start(value, self.src, CallMode::Group, &mut self.call_starts).0 != value {
+                    continue;
+                }
+                initializer_target(value, self.src, &mut self.call_starts, false)
+            } else {
+                callee
+            };
+            let Some((name, links)) = self.initializer_name(named_target, &resolved) else { continue };
             if name.is_empty() {
                 continue;
             }
@@ -1337,13 +1377,13 @@ impl<'t> Walker<'t> {
             }
             remaining -= name.len();
             // A single argument holds all labels in build(from:using:).
-            let reference = self.text(suffix) != "()" && suffix.named_children(&mut suffix.walk())
+            let reference = group.is_some() || self.text(suffix) != "()" && suffix.named_children(&mut suffix.walk())
                 .find(|c| c.kind() == "value_arguments")
                 .and_then(|a| a.named_children(&mut a.walk()).find(|c| c.kind() == "value_argument"))
                 .and_then(|a| a.child_by_field_name("reference_specifier"))
                 .is_some();
-            let mut operand = None;
-            if arithmetic.get(next).is_some_and(|&pos| pos < target.end_byte()) {
+            let mut operand = group.map(|_| callee);
+            if operand.is_none() && arithmetic.get(next).is_some_and(|&pos| pos < target.end_byte()) {
                 // Follow the same first child as call_start. A direct call already
                 // knows its operand. Do not carry it across parentheses or wrappers.
                 let receiver = if target.kind() == "navigation_expression" { target.named_child(0) } else { Some(target) };
@@ -1366,12 +1406,11 @@ impl<'t> Walker<'t> {
 
     /// Follow extract_call's receiver rules using identifiers and previously
     /// resolved calls, so a chain never needs to be reparsed from source.
-    fn initializer_name(&mut self, node: Node<'t>, resolved: &HashMap<usize, InitializerCall<'t>>) -> Option<(String, u8)> {
-        let mut callee = initializer_target(node, self.src, &mut self.call_starts);
+    fn initializer_name(&mut self, mut callee: Node<'t>, resolved: &HashMap<usize, InitializerCall<'t>>) -> Option<(String, u8)> {
         // Unwrap the function in left!(1) here, leaving receivers such as
         // service!.right(2) to the existing receiver rules.
         while callee.kind() == "postfix_expression" && callee.child_by_field_name("operation")?.kind() == "bang" {
-            callee = initializer_target(callee.child_by_field_name("target")?, self.src, &mut self.call_starts);
+            callee = initializer_target(callee.child_by_field_name("target")?, self.src, &mut self.call_starts, false);
         }
         match callee.kind() {
             "call_expression" => {
@@ -1389,7 +1428,7 @@ impl<'t> Walker<'t> {
         }
         // A numeric suffix selects a tuple position, even in (handlers.0)(x).
         let method = self.text(initializer_member(callee)?);
-        let mut receiver = initializer_target(callee.child_by_field_name("target")?, self.src, &mut self.call_starts);
+        let mut receiver = initializer_target(callee.child_by_field_name("target")?, self.src, &mut self.call_starts, false);
         if is_literal_receiver(receiver.kind()) {
             return None;
         }
@@ -1424,7 +1463,7 @@ impl<'t> Walker<'t> {
             let Some(suffix) = initializer_member(receiver) else { return Some((method.to_string(), 1)) };
             let Some(parent) = receiver.child_by_field_name("target") else { return Some((method.to_string(), 1)) };
             path.push(self.text(suffix));
-            receiver = initializer_target(parent, self.src, &mut self.call_starts);
+            receiver = initializer_target(parent, self.src, &mut self.call_starts, false);
         }
         if receiver.kind() == "simple_identifier" {
             path.push(self.text(receiver));
@@ -1475,7 +1514,7 @@ impl<'t> Walker<'t> {
             return;
         }
         let (start, _) = call_start(node, self.src, CallMode::Position, &mut self.call_starts);
-        let Some(func) = call_target(func, self.src) else { return };
+        let Some(func) = call_target(func, self.src, false) else { return };
         // A tuple position names no function, even in (pair().0)(seed()).
         // Look through grouped operators for the numeric suffix in (-pair().0)().
         // The walker visits the receiver and arguments separately.
@@ -1527,7 +1566,7 @@ impl<'t> Walker<'t> {
                         .or_else(|| func.child_by_field_name("operand"))
                         .or_else(|| func.child_by_field_name("argument"))
                         .or_else(|| func.named_child(0))
-                }.and_then(|r| call_target(r, self.src));
+                }.and_then(|r| call_target(r, self.src, false));
                 if let Some(r) = receiver {
                     if is_literal_receiver(r.kind()) {
                         return; // `"lit".upper()` / `5.times()` — nothing
